@@ -72,6 +72,18 @@ struct Config {
   std::vector<uint64_t> pleMultipliers;
   std::vector<int64_t> pleHeadOffsets;
   std::vector<int64_t> pleHeadVocabSizes;
+  // Gemma 4 fields
+  uint32_t headDimSwa = 0;       // sliding-window attention head dim
+  uint32_t valueDim = 0;         // value head dim (global attention)
+  uint32_t valueDimSwa = 0;      // value head dim (sliding-window attention)
+  float ropeThetaSwa = 0;        // RoPE theta for sliding-window layers
+  uint32_t ropeDimSwa = 0;       // RoPE dimension for sliding-window layers
+  uint32_t slidingWindow = 0;    // sliding window size
+  uint32_t sharedKvLayers = 0;   // number of shared KV layers
+  uint32_t perLayerInputDim = 0; // PLE per-layer input dimension
+  float finalLogitSoftcap = 0;   // final logit softcapping value
+  uint32_t contextLength = 0;    // trained context length
+  uint32_t ffnLength = 0;        // feed-forward intermediate size
 };
 
 class Checkpoint {

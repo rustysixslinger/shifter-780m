@@ -52,11 +52,17 @@ std::string T(uint32_t i) { return "text.layers." + std::to_string(i) + "."; }
 
 Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv, Options o)
     : ck_(gguf), modelPath_(gguf), opt_(o), gpu_(o.verbose) {
+  std::fflush(stdout);
+  std::printf("Model::Model: START\n");
+  std::fflush(stdout);
   if (opt_.chunk > opt_.capacity)
     opt_.chunk = opt_.capacity;
   const auto &c = ck_.config();
+  std::printf("Model::Model: modelType=%s\n", c.modelType.c_str());
+  std::fflush(stdout);
   isInkling_ = (c.modelType == "inkling2_loop_text");
   isQwen4_ = (c.modelType == "qwen4_moe_text");
+  isGemma4_ = (c.modelType == "gemma4");
   if (isInkling_) {
     if (opt_.draft.empty() && (opt_.mtp || opt_.specK > 0)) {
       auto cand = gguf.parent_path() / "Inkling-2-Mini-DSpark.gguf";
@@ -67,6 +73,10 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
   }
   if (isQwen4_) {
     qwen4_init(spv);
+    return;
+  }
+  if (isGemma4_) {
+    gemma4_init(spv);
     return;
   }
   auto mk = [&](const char *name, uint32_t push, std::vector<uint32_t> spec = {}) {
@@ -1379,6 +1389,8 @@ std::vector<float> Model::step(uint32_t token, int stopAfter) {
     return inkling_step(token, stopAfter);
   if (isQwen4_)
     return qwen4_step(token, stopAfter);
+  if (isGemma4_)
+    return gemma4_step(token, stopAfter);
   const auto &c = ck_.config();
   if (pos_ >= opt_.capacity)
     throw sq::Error("context capacity exhausted");

@@ -202,6 +202,12 @@ private:
                             bool batchMode);
   // ---- Qwen4-35B-A3B (HC + GDN-sigmoid + QSA + PLE + MTP), see qwen4.cpp
   void qwen4_init(const std::filesystem::path &spv);
+  void gemma4_init(const std::filesystem::path &spv);
+  void gemma4_upload_weights();
+  void gemma4_alloc_buffers();
+  void gemma4_setup_pipelines(const std::filesystem::path &spv);
+  std::vector<float> gemma4_step(uint32_t token, int stopAfter);
+  void gemma4_embed_token(uint32_t token, float *dst);
   void qwen4_upload_weights();
   void qwen4_alloc_batch();
   void qwen4_reset();
@@ -263,6 +269,8 @@ private:
   vk::Buffer scratch_, state_, kv_, io_, batch_;
   vk::Buffer mtpShortlist_, mtpHeadCore_, mtpHeadScale_, mtpArgmaxBuf_;
   vk::Buffer specState_, specGdnQkv_, specGdnAb_, specHiddens_, specTaps_;
+  // Gemma 4 attention scratch buffers
+  vk::Buffer scratch_input_, scratch_q_, scratch_k_, scratch_v_, scratch_a8_, scratch_attn_input_, scratch_gate_, scratch_up_;
   uint32_t lastVerifyT_ = 0;
   std::vector<uint32_t> mtpVocabIds_;
   std::unique_ptr<DsparkEngine> dspark_;
@@ -270,6 +278,7 @@ private:
   std::unique_ptr<VisionModel> vision_;
   bool isInkling_ = false;
   bool isQwen4_ = false;
+  bool isGemma4_ = false;
   uint32_t inkSlots_ = 0;
   uint32_t qsaLayers_ = 0;
   uint64_t pleRingOff_ = 0;

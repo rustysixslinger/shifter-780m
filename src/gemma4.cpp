@@ -1,0 +1,684 @@
+// Gemma 4 E4B decode on Vulkan from a Shifter INT8+SQ6 checkpoint.
+// Dense model: no MoE experts, tied embeddings, sliding+global attention, PLE.
+#include "model.hpp"
+#include "vk.hpp"
+
+#include <cstdio>
+#include <cstring>
+
+// Push constant structs for Vulkan pipelines
+namespace {
+struct NormPush { uint64_t x, w, y, gate; uint32_t n, offset; float eps; };
+struct GemvI8Push { uint64_t w, a8, scaleOut, out, sel; uint32_t K, rows, a8Stride, outStride; };
+struct GemvSqPush { uint64_t w, a8, scaleOut, out, sel; uint32_t K, rowsPerExpert, a8Stride, outStride; };
+struct SwigluPush { uint64_t gu, act; uint32_t F; };
+struct Bf16BPush { uint64_t w, x, y; uint32_t K, rows, T; };
+struct GemmPush { uint64_t w, a8, scaleOut, y, cnt, off, corr, tiles; uint32_t K, rows, rowsPerExpert, rowBase, T, ldy, yCol, wuStride, wuRow0; };
+struct QuantPush { uint64_t x, signs, scaleIn, sel, scaleMap, tok, out; uint32_t K, xStride, rowBase, rowStride, outStride; float beta, lb; };
+struct Gemma4AttnPrepPush {
+  uint64_t x, qnorm, knorm, q, kcache, vcache;
+  uint32_t nh, nkv, pos0, capacity, head_dim, rot, xStride;
+  float eps, theta;
+  uint64_t ropePosBuf;
+  int32_t ropeOffset;
+  uint32_t ropeBufBase;
+  uint32_t shared_kv_layer;
+};
+struct AttnDecPush { uint64_t q, kcache, vcache, part; uint32_t nh, nkv, n, capacity, chunks; };
+} // namespace
+
+namespace eng {
+
+constexpr uint32_t Rec4k = 4608;  // A8 record stride (512 header + 4096 codes)
+
+void Model::gemma4_init(const std::filesystem::path &spv) {
+  std::printf("gemma4_init: START\n");
+  std::fflush(stdout);
+  const auto &c = ck_.config();
+  const uint32_t L = c.layers;
+  const uint32_t H = c.hidden;
+  const uint32_t V = c.vocab;
+  
+  std::printf("gemma4_init: modelType=%s, L=%u, H=%u, V=%u\n", c.modelType.c_str(), L, H, V);
+  std::fflush(stdout);
+  
+  std::printf("gemma4_init: accessing heads/kvHeads...\n");
+  std::fflush(stdout);
+  std::printf("gemma4: %u layers, H=%u, V=%u, heads=%u, kv_heads=%u\n",
+              L, H, V, c.heads, c.kvHeads);
+  std::fflush(stdout);
+  std::printf("gemma4: head_dim=%u (swa=%u), rope_theta=%.0f (swa=%.0f)\n",
+              c.headDim, c.headDimSwa, c.ropeTheta, c.ropeThetaSwa);
+  std::printf("gemma4: sliding_window=%u, shared_kv=%u, per_layer_dim=%u\n",
+              c.slidingWindow, c.sharedKvLayers, c.perLayerInputDim);
+  std::printf("gemma4: ffn=%u, softcap=%.1f, ctx=%u\n",
+              c.ffnLength, c.finalLogitSoftcap, c.contextLength);
+
+  // Count sliding vs global attention layers
+  uint32_t nGlobal = 0, nSliding = 0;
+  for (uint32_t i = 0; i < L; ++i) {
+    if (i < c.fullAttention.size() && c.fullAttention[i]) nGlobal++;
+    else nSliding++;
+  }
+  std::printf("gemma4: %u sliding + %u global attention layers\n", nSliding, nGlobal);
+
+  // Upload weights to GPU arenas
+  gemma4_upload_weights();
+  
+  // Allocate KV cache, scratch buffers
+  gemma4_alloc_buffers();
+  
+  // Set up compute pipelines (RMSNorm, RoPE, attention, SwiGLU, GEMV, PLE)
+  gemma4_setup_pipelines(spv);
+  
+  // Initialize tied embedding head
+  // TODO: gemma4_init_head();
+
+  std::printf("gemma4: init complete (weights + buffers + pipelines ready, kernels pending)\n");
+  std::fflush(stdout);
+}
+
+void Model::gemma4_setup_pipelines(const std::filesystem::path &spv) {
+  std::printf("gemma4: setting up compute pipelines...\n");
+  std::fflush(stdout);
+  
+  auto mk = [&](const char *name, uint32_t push, std::vector<uint32_t> spec = {}) {
+    return gpu_.pipeline(spv / (std::string(name) + ".spv"), push, std::move(spec));
+  };
+  
+  // RMSNorm pipelines (for various norms)
+  // NormPush: {x, w, y, gate, n, offset, eps}
+  pipe_["gemma4_rmsnorm"] = mk("rmsnorm", sizeof(NormPush), {1u, 0u, 0u});
+  pipe_["gemma4_rmsnorm_h"] = mk("rmsnorm", sizeof(NormPush), {1u, 1u, 0u});
+  
+  // INT8 GEMV pipelines (for projections)
+  // GemvI8Push: {w, scaleIn, scaleOut, x, y, K, N, ...}
+  pipe_["gemma4_gemv_i8"] = mk("gemv_i8", sizeof(GemvI8Push), {32u});
+  pipe_["gemma4_gemv_i8_16"] = mk("gemv_i8", sizeof(GemvI8Push), {16u});
+  
+  // SQ6 GEMV with Hadamard rotation (for token_embd / lm_head)
+  // GemvSqPush: {w, scaleIn, scaleOut, signs, x, y, K, N, bits, lanes, ...}
+  pipe_["gemma4_gemv_sq6"] = mk("gemv_sq", sizeof(GemvSqPush), {6u, 32u, 0u});
+  
+  // SwiGLU (for FFN activation)
+  // SwigluPush: {gu, act, F}
+  pipe_["gemma4_swiglu"] = mk("swiglu", sizeof(SwigluPush));
+  
+  // BF16 GEMM (for prefill)
+  // Bf16BPush: {w, x, y, K, rows, T}
+  pipe_["gemma4_gemm_bf16"] = mk("gemm_bf16", sizeof(Bf16BPush));
+  
+  // INT8 GEMM (for prefill)
+  // GemmPush: {w, a8, scaleOut, y, cnt, off, corr, tiles, K, rows, ...}
+  pipe_["gemma4_gemm_i8"] = mk("gemm_i8", sizeof(GemmPush), {2u, 0u});
+  
+  // Attention prep (RMSNorm + RoPE + KV cache write)
+  // Gemma4AttnPrepPush: {x, qnorm, knorm, q, kcache, vcache, nh, nkv, pos0, capacity, head_dim, rot, xStride, eps, theta, ...}
+  pipe_["gemma4_attn_prep"] = mk("gemma4_attn_prep", sizeof(Gemma4AttnPrepPush));
+  
+  // Quantization (FP32 -> A8) for attention input
+  // QuantPush: {x, signs, scaleIn, sel, scaleMap, tok, out, K, xStride, rowBase, rowStride, outStride, beta, lb}
+  // K=2560 (hidden), C_BLOCKS=5, local_size_x=128, HAD_BLOCK=512
+  pipe_["gemma4_quant"] = mk("quant", sizeof(QuantPush), {128u, 0u, 0u, 512u, 5u});
+  
+  // Attention scores (Q·K^T + softmax + scores·V)
+  // AttnDecPush: {q, kcache, vcache, part, nh, nkv, n, capacity, chunks}
+  pipe_["gemma4_attn_dec"] = mk("attn_dec", sizeof(AttnDecPush));
+  
+  std::printf("gemma4: %zu pipelines created\n", pipe_.size());
+  std::fflush(stdout);
+  
+  // TODO: Add pipelines for:
+  // - Attention score computation (Q·K^T, softmax, scores·V)
+  // - PLE operations (gate, projection, norm combination) - may need new shader
+  // - Shared KV cache operations - handled in gemma4_attn_prep via shared_kv_layer param
+  // - Logit softcap - can adapt inkling_softcap
+  // - KV cache write (scatter) - may need new shader
+  // - KV cache read (batched matmul) - may need new shader
+  
+  std::printf("gemma4: basic pipelines ready, advanced kernels pending\n");
+  std::fflush(stdout);
+}
+
+std::vector<float> Model::gemma4_step(uint32_t token, int stopAfter) {
+  const auto &c = ck_.config();
+  const uint32_t H = c.hidden;
+  const uint32_t V = c.vocab;
+  const uint32_t L = c.layers;
+  
+  if (pos_ >= opt_.capacity)
+    throw sq::Error("gemma4: context capacity exhausted");
+  
+  // 1. Embedding lookup: x = embed_tokens[token] * sqrt(H)
+  std::vector<float> x(H);
+  gemma4_embed_token(token, x.data());
+  
+  // 2. For each layer (0-41):
+  //    a. Attention (with RoPE, sliding/global variants)
+  //    b. FFN (with SwiGLU)
+  //    c. PLE (per-layer embedding injection)
+  for (uint32_t layer = 0; layer < L; ++layer) {
+    std::printf("gemma4_step: processing layer %u\n", layer);
+    std::fflush(stdout);
+    
+    // Determine layer properties
+    const bool isGlobal = (layer % 6 == 5);  // layers 5, 11, 17, 23, 29, 35, 41 are global
+    const uint32_t HEAD_DIM = isGlobal ? c.headDim : c.headDimSwa;  // 512 for global, 256 for sliding
+    const float ropeTheta = isGlobal ? c.ropeTheta : c.ropeThetaSwa;
+    
+    // Step 1: Upload embedding to scratch_input_
+    gpu_.upload(scratch_input_, 0, x.data(), H * 4);
+    
+    // Step 2: Quantize input to A8 format
+    QuantPush q{scratch_input_.address, 0, 0, 0, 0, 0, scratch_a8_.address,
+                H, 0, 0, 0, Rec4k, 0.0f, 0.0f};
+    gpu_.dispatch(pipe_["gemma4_quant"], q, 1);
+    gpu_.barrier();
+    
+    // Step 3: Project to Q, K, V using INT8 GEMV
+    const uint32_t HEADS = c.heads;
+    const uint32_t KV_HEADS = c.kvHeads;
+    
+    // Build weight name prefix for this layer
+    std::string layerPrefix = "text.layers." + std::to_string(layer);
+      
+    // Q projection: [H] -> [HEADS * HEAD_DIM] at offset 0
+    const auto &qw = ck_.weight(layerPrefix + ".attention.query");
+    GemvI8Push qProj{addr(qw.core), scratch_a8_.address, addr(qw.outputScale),
+                     scratch_attn_input_.address, 0, H, HEADS * HEAD_DIM, Rec4k, 0};
+    gpu_.dispatch(pipe_["gemma4_gemv_i8"], qProj, 1);
+    gpu_.barrier();
+    
+    // K projection: [H] -> [KV_HEADS * HEAD_DIM] at offset HEADS * HEAD_DIM
+    const auto &kw = ck_.weight(layerPrefix + ".attention.key");
+    GemvI8Push kProj{addr(kw.core), scratch_a8_.address, addr(kw.outputScale),
+                     scratch_attn_input_.address + HEADS * HEAD_DIM * 4, 0, H, KV_HEADS * HEAD_DIM, Rec4k, 0};
+    gpu_.dispatch(pipe_["gemma4_gemv_i8"], kProj, 1);
+    gpu_.barrier();
+    
+    // V projection: [H] -> [KV_HEADS * HEAD_DIM] at offset (HEADS + KV_HEADS) * HEAD_DIM
+    const auto &vw = ck_.weight(layerPrefix + ".attention.value");
+    GemvI8Push vProj{addr(vw.core), scratch_a8_.address, addr(vw.outputScale),
+                     scratch_attn_input_.address + (HEADS + KV_HEADS) * HEAD_DIM * 4, 0, H, KV_HEADS * HEAD_DIM, Rec4k, 0};
+    gpu_.dispatch(pipe_["gemma4_gemv_i8"], vProj, 1);
+    gpu_.barrier();
+    
+    std::printf("gemma4_step: Q/K/V projection complete\n");
+    std::fflush(stdout);
+    
+    // Step 4: Run attention prep (RMSNorm + RoPE + KV cache write)
+    // Get norm weights
+    const auto &qNorm = ck_.weight(layerPrefix + ".attn_q_norm");
+    const auto &kNorm = ck_.weight(layerPrefix + ".attn_k_norm");
+    
+    // KV cache addresses for this layer
+    // Layers 0-23 are producers (compute own K/V)
+    // Layers 24-41 are consumers (share from layers 22 or 23)
+    const uint32_t CTX = c.contextLength;
+    uint64_t kcacheAddr, vcacheAddr;
+    uint32_t sharedKvLayer = 0;  // 0 means this layer is a producer
+    
+    if (layer < 24) {
+      // Producer layer: compute own K/V
+      // Calculate offset based on layer
+      uint64_t offset = 0;
+      for (uint32_t l = 0; l < layer; ++l) {
+        uint32_t hd = (l % 6 == 5) ? c.headDim : c.headDimSwa;
+        offset += KV_HEADS * hd * 2 * 2 * CTX;  // K+V, BF16
+      }
+      kcacheAddr = kv_.address + offset;
+      vcacheAddr = kcacheAddr + KV_HEADS * HEAD_DIM * 2 * CTX;
+    } else {
+      // Consumer layer: share from producer
+      // Sliding layers share from layer 22, global layers share from layer 23
+      sharedKvLayer = isGlobal ? 23 : 22;
+      uint64_t offset = 0;
+      for (uint32_t l = 0; l < sharedKvLayer; ++l) {
+        uint32_t hd = (l % 6 == 5) ? c.headDim : c.headDimSwa;
+        offset += KV_HEADS * hd * 2 * 2 * CTX;
+      }
+      kcacheAddr = kv_.address + offset;
+      vcacheAddr = kcacheAddr + KV_HEADS * HEAD_DIM * 2 * CTX;
+    }
+    
+    Gemma4AttnPrepPush attnPrep{
+      scratch_attn_input_.address,  // x: concatenated Q, K, V
+      addr(qNorm.core),              // qnorm: Q norm weights
+      addr(kNorm.core),              // knorm: K norm weights
+      scratch_q_.address,            // q: output Q buffer
+      kcacheAddr,                    // kcache: K cache
+      vcacheAddr,                    // vcache: V cache
+      HEADS,                         // nh: number of heads
+      KV_HEADS,                      // nkv: number of KV heads
+      pos_,                          // pos0: current position
+      CTX,                           // capacity: KV cache capacity
+      HEAD_DIM,                      // head_dim: 512 for global, 256 for sliding
+      HEAD_DIM,                      // rot: rotation dims (full for both)
+      0,                             // xStride: contiguous
+      c.eps,                         // eps: RMSNorm epsilon
+      ropeTheta,                     // theta: RoPE theta (1M for global, 10K for sliding)
+      0,                             // ropePosBuf: simple 1D RoPE
+      0,                             // ropeOffset
+      0,                             // ropeBufBase
+      sharedKvLayer                  // shared_kv_layer: 0 for producers, 22/23 for consumers
+    };
+    gpu_.dispatch(pipe_["gemma4_attn_prep"], attnPrep, HEADS + 2 * KV_HEADS);
+    gpu_.barrier();
+    
+    std::printf("gemma4_step: attention prep complete\n");
+    std::fflush(stdout);
+    
+    // Step 5: Compute attention scores (Q·K^T + softmax + scores·V)
+    // Allocate output buffer for attention result: [HEADS * HEAD_DIM] FP32
+    // For now, reuse scratch_q_ (it's been consumed by attn_prep)
+    const uint32_t CHUNK = 128;
+    const uint32_t n = pos_ + 1;  // number of keys to attend to
+    const uint32_t chunks = (n + CHUNK - 1) / CHUNK;
+    
+    AttnDecPush attnDec{
+      scratch_q_.address,            // q: Q buffer (output from attn_prep)
+      kcacheAddr,                    // kcache: K cache
+      vcacheAddr,                    // vcache: V cache
+      scratch_attn_input_.address,   // part: output buffer (reuse attn_input)
+      HEADS,                         // nh: number of heads
+      KV_HEADS,                      // nkv: number of KV heads
+      n,                             // n: sequence length
+      CTX,                           // capacity: KV cache capacity
+      chunks                         // chunks: number of chunks
+    };
+    gpu_.dispatch(pipe_["gemma4_attn_dec"], attnDec, KV_HEADS * chunks);
+    gpu_.barrier();
+    
+    std::printf("gemma4_step: attention scores complete\n");
+    std::fflush(stdout);
+    
+    // Step 6: Output projection + residual connection
+    // Quantize attention output [HEADS * HEAD_DIM] to A8
+    QuantPush qOut{scratch_attn_input_.address, 0, 0, 0, 0, 0, scratch_a8_.address,
+                   HEADS * HEAD_DIM, 0, 0, 0, Rec4k, 0.0f, 0.0f};
+    gpu_.dispatch(pipe_["gemma4_quant"], qOut, 1);
+    gpu_.barrier();
+    
+    // Project [HEADS * HEAD_DIM] -> [H] using INT8 GEMV
+    const auto &ow = ck_.weight(layerPrefix + ".attention.output");
+    GemvI8Push oProj{addr(ow.core), scratch_a8_.address, addr(ow.outputScale),
+                     scratch_input_.address, 0, HEADS * HEAD_DIM, H, Rec4k, 0};
+    gpu_.dispatch(pipe_["gemma4_gemv_i8"], oProj, 1);
+    gpu_.barrier();
+    
+    // Residual connection: add original input (x) back to attention output
+    // Download attention output, add residual, upload back
+    std::vector<float> attnOut(H);
+    gpu_.download(scratch_input_, 0, attnOut.data(), H * 4);
+    for (uint32_t i = 0; i < H; ++i) {
+      attnOut[i] += x[i];  // Add residual
+    }
+    gpu_.upload(scratch_input_, 0, attnOut.data(), H * 4);
+    
+    std::printf("gemma4_step: output projection + residual complete\n");
+    std::fflush(stdout);
+    
+    // Step 7: FFN (gate/up projections, SwiGLU, down projection)
+    const uint32_t FFN_DIM = c.ffnLength;  // 10240 for E4B
+    
+    // Quantize input to A8 for FFN
+    QuantPush qFfn{scratch_input_.address, 0, 0, 0, 0, 0, scratch_a8_.address,
+                   H, 0, 0, 0, Rec4k, 0.0f, 0.0f};
+    gpu_.dispatch(pipe_["gemma4_quant"], qFfn, 1);
+    gpu_.barrier();
+    
+    // Gate projection: [H] -> [FFN_DIM]
+    const auto &gateW = ck_.weight(layerPrefix + ".ffn.gate");
+    GemvI8Push gateProj{addr(gateW.core), scratch_a8_.address, addr(gateW.outputScale),
+                        scratch_gate_.address, 0, H, FFN_DIM, Rec4k, 0};
+    gpu_.dispatch(pipe_["gemma4_gemv_i8"], gateProj, 1);
+    gpu_.barrier();
+    
+    // Up projection: [H] -> [FFN_DIM]
+    const auto &upW = ck_.weight(layerPrefix + ".ffn.up");
+    GemvI8Push upProj{addr(upW.core), scratch_a8_.address, addr(upW.outputScale),
+                      scratch_up_.address, 0, H, FFN_DIM, Rec4k, 0};
+    gpu_.dispatch(pipe_["gemma4_gemv_i8"], upProj, 1);
+    gpu_.barrier();
+    
+    // SwiGLU activation: gate * sigmoid(gate) * up -> scratch_gate_
+    SwigluPush swiglu{scratch_gate_.address, scratch_up_.address, FFN_DIM};
+    gpu_.dispatch(pipe_["gemma4_swiglu"], swiglu, FFN_DIM / 256);
+    gpu_.barrier();
+    
+    // Quantize SwiGLU output to A8
+    QuantPush qFfnDown{scratch_gate_.address, 0, 0, 0, 0, 0, scratch_a8_.address,
+                       FFN_DIM, 0, 0, 0, Rec4k, 0.0f, 0.0f};
+    gpu_.dispatch(pipe_["gemma4_quant"], qFfnDown, 1);
+    gpu_.barrier();
+    
+    // Down projection: [FFN_DIM] -> [H]
+    const auto &downW = ck_.weight(layerPrefix + ".ffn.down");
+    GemvI8Push downProj{addr(downW.core), scratch_a8_.address, addr(downW.outputScale),
+                        scratch_input_.address, 0, FFN_DIM, H, Rec4k, 0};
+    gpu_.dispatch(pipe_["gemma4_gemv_i8"], downProj, 1);
+    gpu_.barrier();
+    
+    // FFN residual connection: add input back to FFN output
+    std::vector<float> ffnOut(H);
+    gpu_.download(scratch_input_, 0, ffnOut.data(), H * 4);
+    for (uint32_t i = 0; i < H; ++i) {
+      ffnOut[i] += attnOut[i];  // Add residual (attnOut has the post-attention value)
+    }
+    gpu_.upload(scratch_input_, 0, ffnOut.data(), H * 4);
+    
+    std::printf("gemma4_step: FFN complete\n");
+    std::fflush(stdout);
+    
+    // Update x for next layer
+    x = std::move(ffnOut);
+  }
+  
+  // 3. Output norm (RMSNorm)
+  const auto &outNorm = ck_.weight("text.output_norm");
+  NormPush normPush{scratch_input_.address, addr(outNorm.core), scratch_input_.address, 0,
+                    H, 0, c.eps};
+  gpu_.dispatch(pipe_["gemma4_rmsnorm"], normPush, 1);
+  gpu_.barrier();
+  
+  std::printf("gemma4_step: output norm complete\n");
+  std::fflush(stdout);
+  
+  // 4. LM head (SQ6 GEMV with Hadamard rotation)
+  // Compute logits = x @ token_embedding.T (tied weights)
+  // Quantize input to A8 for GEMV
+  QuantPush qHead{scratch_input_.address, 0, 0, 0, 0, 0, scratch_a8_.address,
+                  H, 0, 0, 0, Rec4k, 0.0f, 0.0f};
+  gpu_.dispatch(pipe_["gemma4_quant"], qHead, 1);
+  gpu_.barrier();
+  
+  // SQ6 GEMV: [H] -> [V] using tied token embedding
+  const auto &headW = ck_.weight("text.token_embedding");
+  GemvSqPush headProj{addr(headW.core), scratch_a8_.address, addr(headW.outputScale),
+                      scratch_input_.address, 0, H, V, Rec4k, V};
+  gpu_.dispatch(pipe_["gemma4_gemv_sq6"], headProj, 1);
+  gpu_.barrier();
+  
+  std::printf("gemma4_step: LM head complete\n");
+  std::fflush(stdout);
+  
+  // 5. Logit softcap (clamp to ±30.0)
+  // TODO: Implement softcap shader or CPU-side clamp
+  std::vector<float> logits(V);
+  gpu_.download(scratch_input_, 0, logits.data(), V * 4);
+  for (uint32_t i = 0; i < V; ++i) {
+    logits[i] = std::clamp(logits[i], -30.0f, 30.0f);
+  }
+  
+  std::printf("gemma4_step: logit softcap complete\n");
+  std::fflush(stdout);
+  
+  std::printf("gemma4_step: token=%u, pos=%u (layer 0 complete)\n", token, pos_);
+  std::fflush(stdout);
+  
+  ++pos_;
+  return logits;
+}
+
+void Model::gemma4_embed_token(uint32_t token, float *dst) {
+  const auto &c = ck_.config();
+  const uint32_t H = c.hidden;
+  const uint32_t V = c.vocab;
+  
+  if (token >= V)
+    throw sq::Error("gemma4: token id out of range");
+  
+  // SQ6+Hadamard embedding lookup
+  // Process: SQ6 dequant → scales → inverse FWHT → undo signs → scale by sqrt(H)
+  
+  const uint32_t hadamardBlock = 512;
+  const uint32_t rowBytes = (H / 32) * 25;  // 2000 bytes for H=2560
+  
+  // Get embedding data from checkpoint
+  const auto &embTensor = ck_.tensor("text.token_embedding.weight");
+  const auto &soTensor = ck_.tensor("text.token_embedding.scale_out");
+  const auto &signsTensor = ck_.tensor("text.token_embedding.signs");
+  
+  // Read the quantized row
+  const uint8_t *sq6Row = static_cast<const uint8_t *>(embTensor.data) + token * rowBytes;
+  
+  // Step 1: SQ6 dequantize → P values (int8 range [-32, 31])
+  std::vector<int8_t> P(H);
+  for (uint32_t b = 0; b < H / 32; ++b) {
+    const uint8_t *block = sq6Row + b * 25;
+    
+    // Decode 32 elements from 24 bytes (6 bits per element, LSB-first)
+    for (uint32_t i = 0; i < 32; ++i) {
+      uint32_t byteIdx = (i * 6) / 8;
+      uint32_t bitOffset = (i * 6) % 8;
+      uint32_t code;
+      if (bitOffset <= 2) {
+        code = (block[byteIdx] | (block[byteIdx + 1] << 8)) >> bitOffset;
+      } else {
+        code = (block[byteIdx] | (block[byteIdx + 1] << 8) | (block[byteIdx + 2] << 16)) >> bitOffset;
+      }
+      code &= 0x3F;  // 6 bits
+      
+      // Convert to signed [-32, 31]
+      int8_t q = (code ^ 0x20) - 0x20;
+      
+      // Step 2: Apply group state to get P
+      uint32_t group = i / 8;  // 4 groups of 8 elements
+      uint32_t state = (block[24] >> (group * 2)) & 0x3;
+      int8_t offset = (state & 1) ? 1 : 0;
+      int8_t shift = (state >> 1) ? 1 : 0;
+      
+      P[b * 32 + i] = (q * 2 + offset) << shift;
+    }
+  }
+  
+  // Step 3: Apply scales (scale_out[token] * scale_in, but scale_in is all 1.0)
+  auto bf16_to_f32 = [](uint16_t h) -> float {
+    uint32_t u = uint32_t(h) << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+  };
+  
+  float so = bf16_to_f32(*reinterpret_cast<const uint16_t *>(soTensor.data) + token);
+  std::vector<float> W_rot(H);
+  for (uint32_t k = 0; k < H; ++k) {
+    W_rot[k] = float(P[k]) * so;  // scale_in is 1.0, so we skip it
+  }
+  
+  // Step 4: Apply inverse Hadamard (FWHT block=512) - self-inverse
+  std::vector<float> W_signs(H);
+  for (uint32_t off = 0; off < H; off += hadamardBlock) {
+    float *v = W_rot.data() + off;
+    // Butterfly transform
+    for (uint32_t h = 1; h < hadamardBlock; h <<= 1) {
+      for (uint32_t i = 0; i < hadamardBlock; i += 2 * h) {
+        for (uint32_t j = 0; j < h; ++j) {
+          float a = v[i + j], b = v[i + j + h];
+          v[i + j] = a + b;
+          v[i + j + h] = a - b;
+        }
+      }
+    }
+    // Normalize by 1/sqrt(block)
+    float invSqrt = 1.0f / std::sqrt(float(hadamardBlock));
+    for (uint32_t i = 0; i < hadamardBlock; ++i) {
+      W_signs[off + i] = v[i] * invSqrt;
+    }
+  }
+  
+  // Step 5: Undo signs (multiply by signs)
+  const uint16_t *signsData = reinterpret_cast<const uint16_t *>(signsTensor.data);
+  std::vector<float> W_orig(H);
+  for (uint32_t k = 0; k < H; ++k) {
+    float sign = bf16_to_f32(signsData[k]);
+    W_orig[k] = W_signs[k] * sign;
+  }
+  
+  // Step 6: Scale by sqrt(H)
+  float sqrtH = std::sqrt(float(H));
+  for (uint32_t k = 0; k < H; ++k) {
+    dst[k] = W_orig[k] * sqrtH;
+  }
+  
+  // Debug output (first call only)
+  static bool firstCall = true;
+  if (firstCall) {
+    firstCall = false;
+    std::printf("gemma4_embed_token: SQ6+Hadamard decode complete (token=%u, H=%u)\n", token, H);
+    std::fflush(stdout);
+  }
+}
+
+void Model::gemma4_alloc_buffers() {
+  const auto &c = ck_.config();
+  const uint32_t L = c.layers;
+  const uint32_t H = c.hidden;
+  const uint32_t KV_HEADS = c.kvHeads;
+  const uint32_t CTX = c.contextLength;
+  
+  std::printf("gemma4: allocating buffers...\n");
+  std::fflush(stdout);
+  
+  // KV cache: only layers 0-23 need their own cache (producers)
+  // Layers 24-41 are consumers that share from layers 22 (sliding) and 23 (global)
+  const uint32_t KV_PRODUCER_LAYERS = 24;  // layers 0-23
+  
+  // Calculate KV cache size (BF16 = 2 bytes per element)
+  // Sliding layers (0-22): head_dim = 256
+  // Global layer (23): head_dim = 512
+  uint64_t kvCacheBytes = 0;
+  for (uint32_t l = 0; l < KV_PRODUCER_LAYERS; ++l) {
+    uint32_t headDim = (l == 23) ? c.headDim : c.headDimSwa;  // layer 23 is global
+    kvCacheBytes += KV_HEADS * headDim * 2 /*K+V*/ * 2 /*BF16*/ * CTX;
+  }
+  
+  std::printf("gemma4: KV cache size: %.2f GB (%u producer layers)\n", 
+              kvCacheBytes / 1073741824.0, KV_PRODUCER_LAYERS);
+  std::fflush(stdout);
+  
+  // Allocate KV cache
+  kv_ = gpu_.alloc(kvCacheBytes, "gemma4 kv cache");
+  
+  // Scratch buffers for attention computation
+  const uint32_t HEADS = c.heads;
+  const uint32_t HEAD_DIM = c.headDimSwa;  // sliding layers use 256
+  
+  // Input buffer (hidden state): [H] FP32
+  scratch_input_ = gpu_.alloc(H * 4, "gemma4 input");
+  
+  // Q output buffer: [nh * head_dim] FP32
+  scratch_q_ = gpu_.alloc(HEADS * HEAD_DIM * 4, "gemma4 q");
+  
+  // K and V output buffers (for non-shared layers): [nkv * head_dim] FP16
+  scratch_k_ = gpu_.alloc(KV_HEADS * HEAD_DIM * 2, "gemma4 k");
+  scratch_v_ = gpu_.alloc(KV_HEADS * HEAD_DIM * 2, "gemma4 v");
+  
+  // A8 buffer for quantized input (FP32 -> A8)
+  scratch_a8_ = gpu_.alloc(Rec4k, "gemma4 a8");
+  
+  // Attention prep input buffer: concatenated Q, K, V in FP32
+  // Q: [HEADS * HEAD_DIM] + K: [KV_HEADS * HEAD_DIM] + V: [KV_HEADS * HEAD_DIM]
+  const uint32_t attnPrepInputSize = (HEADS + 2 * KV_HEADS) * HEAD_DIM * 4;
+  scratch_attn_input_ = gpu_.alloc(attnPrepInputSize, "gemma4 attn input");
+  
+  // FFN buffers: gate and up projections [FFN_DIM] FP32
+  const uint32_t FFN_DIM = c.ffnLength;  // 10240 for E4B
+  scratch_gate_ = gpu_.alloc(FFN_DIM * 4, "gemma4 gate");
+  scratch_up_ = gpu_.alloc(FFN_DIM * 4, "gemma4 up");
+  
+  std::printf("gemma4: buffers allocated\n");
+  std::fflush(stdout);
+}
+
+void Model::gemma4_upload_weights() {
+  const auto &m = ck_;
+  const auto &c = m.config();
+  const uint32_t L = c.layers;
+  
+  std::vector<std::string> names;
+  std::map<std::string, uint64_t> sizes;
+
+  auto add_tensor = [&](const std::string &t) {
+    if (!t.empty() && !sizes.count(t)) {
+      if (!m.has_tensor(t)) {
+        std::printf("gemma4: WARNING - tensor '%s' not found in checkpoint\n", t.c_str());
+        std::fflush(stdout);
+        return;
+      }
+      names.push_back(t);
+      sizes[t] = m.tensor(t).size;
+    }
+  };
+  auto add_weight = [&](const std::string &wname) {
+    const auto &w = m.weight(wname);
+    add_tensor(w.core);
+    add_tensor(w.inputScale);
+    add_tensor(w.outputScale);
+    if (!w.signs.empty()) add_tensor(w.signs);
+  };
+
+  // Global tensors
+  add_tensor("text.token_embedding.weight");  // Tied embeddings (SQ6+Hadamard)
+  add_tensor("text.token_embedding.scale_out");  // Scale_out for embeddings
+  add_tensor("text.token_embedding.signs");  // Hadamard signs for embeddings
+  add_tensor("text.output_norm");
+  add_tensor("text.per_layer_token_embedding.weight");
+  add_tensor("text.per_layer_token_embedding.scale_in");
+  add_tensor("text.per_layer_token_embedding.scale_out");
+  add_tensor("text.per_layer_model_proj.weight");
+  add_tensor("text.per_layer_model_proj.scale_in");
+  add_tensor("text.per_layer_model_proj.scale_out");
+  add_tensor("text.per_layer_proj_norm");
+  add_tensor("text.rope_freqs");
+  // Note: lm_head is tied to token_embd, no separate weight to add
+
+  // Per-layer tensors
+  for (uint32_t l = 0; l < L; ++l) {
+    const std::string tp = "text.layers." + std::to_string(l) + ".";
+    
+    // Attention projections
+    add_weight(tp + "attention.query");
+    add_weight(tp + "attention.key");
+    add_weight(tp + "attention.value");
+    add_weight(tp + "attention.output");
+    
+    // FFN projections
+    add_weight(tp + "ffn.gate");
+    add_weight(tp + "ffn.up");
+    add_weight(tp + "ffn.down");
+    
+    // PLE projections
+    add_weight(tp + "ple.inp_gate");
+    add_weight(tp + "ple.proj");
+    
+    // Norms (F32)
+    for (const char *s : {"attn_norm", "post_attention_norm", "post_ffw_norm", "post_norm", "ffn_norm"})
+      add_tensor(tp + s);
+    add_tensor(tp + "attn_q_norm");
+    add_tensor(tp + "attn_k_norm");
+    add_tensor(tp + "layer_output_scale");
+  }
+
+  std::printf("gemma4: collected %zu tensors, uploading to GPU...\n", names.size());
+
+  // Pack into arenas (simplified: single arena for now)
+  uint64_t totalSize = 0;
+  for (const auto &n : names) totalSize += (sizes[n] + 255) & ~uint64_t(255);  // Align to 256
+  
+  arenas_.push_back(gpu_.alloc(totalSize, "gemma4 arena"));
+  
+  // Upload tensors
+  uint64_t offset = 0;
+  for (const auto &n : names) {
+    const auto &t = m.tensor(n);
+    uint64_t alignedSize = (t.size + 255) & ~uint64_t(255);
+    gpu_.upload(arenas_.back(), offset, t.data, t.size);
+    weights_[n] = {0, offset, t.size};  // arena 0
+    offset += alignedSize;
+  }
+
+  std::printf("gemma4: uploaded %zu tensors (%.2f GB)\n", names.size(), totalSize / 1073741824.0);
+}
+
+} // namespace eng

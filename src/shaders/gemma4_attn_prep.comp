@@ -1,0 +1,87 @@
+#version 460
+// Gemma 4 attention prep for token t (gl_WorkGroupID.y) at position pos0 + t.
+// Workgroup per head: heads [0, nh) are query heads, [nh, nh+nkv) key heads, [nh+nkv, nh+2nkv) value heads.
+// q/k: RMSNorm (w+1) over head_dim, RoPE on rot dims.
+// k/v are stored as FP16 into the cache at [kvHead][pos][head_dim].
+// 
+// Gemma 4 specifics:
+// - Sliding layers: head_dim=256, theta=10000, rot=256 (full rotation)
+// - Global layers: head_dim=512, theta=1000000, rot=128 (25% rotation, p-RoPE)
+// - Shared KV: layers 24-41 reuse K/V from layers 22 (sliding) and 23 (global)
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t x, qnorm, knorm, q, kcache, vcache;
+  uint nh, nkv, pos0, capacity, head_dim, rot, xStride;
+  float eps, theta;
+  uint64_t ropePosBuf;
+  int ropeOffset;
+  uint ropeBufBase;
+  uint shared_kv_layer;  // 0 = no sharing, >0 = layer index to read K/V from
+} p;
+shared float red[8];
+shared float vals[256];
+
+void main() {
+  uint h = gl_WorkGroupID.x, d = gl_LocalInvocationID.x, t = gl_WorkGroupID.y;
+  uint pos = p.pos0 + t;
+  F32 x = F32(p.x + uint64_t(t) * p.xStride * 4);
+  
+  // Input layout: q [0, nh*head_dim), k [nh*head_dim, (nh+nkv)*head_dim), v [(nh+nkv)*head_dim, (nh+2*nkv)*head_dim)
+  uint qOff = 0;
+  uint kOff = p.nh * p.head_dim;
+  uint vOff = kOff + p.nkv * p.head_dim;
+  
+  // Handle value heads (no norm, no RoPE)
+  if (h >= p.nh + p.nkv) {
+    uint vh = h - p.nh - p.nkv;
+    F16(p.vcache + (uint64_t(vh) * p.capacity + pos) * p.head_dim * 2).v[d] = 
+      float16_t(x.v[vOff + vh * p.head_dim + d]);
+    return;
+  }
+  
+  // Handle query and key heads (with norm and RoPE)
+  bool isQ = h < p.nh;
+  uint src = isQ ? qOff + h * p.head_dim : kOff + (h - p.nh) * p.head_dim;
+  
+  // If shared KV, read from the shared layer's cache instead of computing
+  if (p.shared_kv_layer > 0 && !isQ) {
+    // For shared KV layers, we still need to compute Q, but K/V come from the shared layer
+    // K is already in the cache from the shared layer, so we just skip storing it
+    // V is also already in the cache, so we skip storing it
+    // But we still need to output Q for the attention computation
+    // Fall through to compute Q normally
+  }
+  
+  // RMSNorm
+  float a = x.v[src + d];
+  float s = subgroupAdd(a * a);
+  if (subgroupElect()) red[gl_SubgroupID] = s;
+  barrier();
+  float ss = 0;
+  for (uint i = 0; i < gl_NumSubgroups; ++i) ss += red[i];
+  a = a * inversesqrt(ss / float(p.head_dim) + p.eps) * (bf16_at(isQ ? p.qnorm : p.knorm, d) + 1.0);
+  vals[d] = a;
+  barrier();
+  
+  // RoPE (only on first rot dimensions)
+  uint half_ = p.rot / 2;
+  if (d < p.rot) {
+    uint i = d % half_;
+    uint rpos = rope_pos_coord(i, pos, p.ropePosBuf, p.ropeOffset, p.ropeBufBase);
+    float freq = pow(p.theta, -2.0 * float(i) / float(p.rot));
+    float ang = float(rpos) * freq;
+    float c = cos(ang), sn = sin(ang);
+    a = d < half_ ? vals[d] * c - vals[d + half_] * sn : vals[d] * c + vals[d - half_] * sn;
+  }
+  
+  // Output Q or store K in cache
+  if (isQ) {
+    F32(p.q + uint64_t(t) * p.nh * p.head_dim * 4).v[h * p.head_dim + d] = a;
+  } else {
+    // Only store K if not using shared KV
+    if (p.shared_kv_layer == 0) {
+      F16(p.kcache + (uint64_t(h - p.nh) * p.capacity + pos) * p.head_dim * 2).v[d] = float16_t(a);
+    }
+  }
+}

@@ -153,7 +153,8 @@ void Checkpoint::parse_header() {
     }
   }
   if (schema != "shifter-ggml-0.1" ||
-      (profile != "qwen35-mapped-sq" && profile != "inkling2-mapped-sq" && profile != "qwen4-mapped-sq"))
+      (profile != "qwen35-mapped-sq" && profile != "inkling2-mapped-sq" && profile != "qwen4-mapped-sq" &&
+       profile != "gemma4-mapped-sq"))
     throw Error("unsupported Shifter profile '" + profile + "' / schema '" + schema + "'");
   for (uint64_t i = 0; i < nt; ++i) {
     auto name = c.str();
@@ -170,20 +171,25 @@ void Checkpoint::parse_header() {
 void Checkpoint::parse_map(const std::string &text) {
   json m = json::parse(text);
   const std::string fmt = m["contract"]["format_version"];
-  if ((fmt != "ggml-qwen35-mapped-0.1" && fmt != "ggml-inkling2-mapped-0.1" && fmt != "ggml-qwen4-mapped-0.1") ||
+  if ((fmt != "ggml-qwen35-mapped-0.1" && fmt != "ggml-inkling2-mapped-0.1" && fmt != "ggml-qwen4-mapped-0.1" &&
+       fmt != "ggml-gemma4-mapped-0.1") ||
       m["contract"]["execution_profile"] != "protected-a8")
     throw Error("unsupported model-map contract");
   const json &c = m["model_components"]["text"]["config"];
   Config &k = config_;
-  k.modelType = c.value("model_type", fmt == "ggml-inkling2-mapped-0.1" ? "inkling2_loop_text" : "qwen35");
+  k.modelType = c.value("model_type",
+      fmt == "ggml-inkling2-mapped-0.1" ? "inkling2_loop_text" :
+      fmt == "ggml-gemma4-mapped-0.1" ? "gemma4" : "qwen35");
   k.hidden = c["hidden_size"];
   k.layers = c["num_hidden_layers"];
   k.heads = c["num_attention_heads"];
   k.kvHeads = c["num_key_value_heads"];
   k.headDim = c["head_dim"];
-  k.experts = c["num_experts"];
-  k.topK = c["num_experts_per_tok"];
-  k.expertFf = c["moe_intermediate_size"];
+  if (c.contains("num_experts")) {
+    k.experts = c["num_experts"];
+    k.topK = c["num_experts_per_tok"];
+    k.expertFf = c["moe_intermediate_size"];
+  }
   k.vocab = c["vocab_size"];
   k.eps = c["rms_norm_eps"].get<float>();
   if (fmt == "ggml-inkling2-mapped-0.1") {
@@ -211,6 +217,25 @@ void Checkpoint::parse_map(const std::string &text) {
       bool s = sw.get<bool>();
       k.isSwa.push_back(s);
       k.fullAttention.push_back(!s);
+    }
+  } else if (fmt == "ggml-gemma4-mapped-0.1") {
+    k.headDimSwa = c.value("head_dim_swa", k.headDim);
+    k.valueDim = c.value("value_dim", k.headDim);
+    k.valueDimSwa = c.value("value_dim_swa", k.headDimSwa);
+    k.ropeTheta = c.value("rope_theta", 1000000.0f);
+    k.ropeThetaSwa = c.value("rope_theta_swa", 10000.0f);
+    k.rotaryDim = c.value("rope_dim", k.headDim);
+    k.ropeDimSwa = c.value("rope_dim_swa", k.headDimSwa);
+    k.slidingWindow = c.value("sliding_window", 512u);
+    k.sharedKvLayers = c.value("shared_kv_layers", 18u);
+    k.perLayerInputDim = c.value("per_layer_input_dim", 256u);
+    k.finalLogitSoftcap = c.value("final_logit_softcapping", 30.0f);
+    k.logitSoftcap = k.finalLogitSoftcap;  // Keep both fields in sync
+    k.contextLength = c.value("context_length", 131072u);
+    k.ffnLength = c.value("feed_forward_length", 10240u);
+    if (c.contains("layer_types")) {
+      for (auto &t : c["layer_types"])
+        k.fullAttention.push_back(t == "full_attention");
     }
   } else {
     k.rotaryDim = uint32_t(k.headDim * c["rope_parameters"]["partial_rotary_factor"].get<double>());

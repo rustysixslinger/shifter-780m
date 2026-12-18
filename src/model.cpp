@@ -486,6 +486,10 @@ void Model::reset() {
     qwen4_reset();
     return;
   }
+  if (isGemma4_) {
+    gemma4_reset();
+    return;
+  }
   pos_ = 0;
   lastLogits_.clear();
   gpu_.fill_zero(state_);

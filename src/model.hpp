@@ -211,6 +211,7 @@ private:
   void qwen4_upload_weights();
   void qwen4_alloc_batch();
   void qwen4_reset();
+  void gemma4_reset();
   void qwen4_ensure_qsa(uint32_t needPositions);
   void qwen4_hc_mix(const std::string &prefix, bool hasInject, uint64_t xn, uint32_t T,
                     uint64_t curOut, uint64_t injOut, bool batchMode, bool verifyMode,
@@ -270,7 +271,9 @@ private:
   vk::Buffer mtpShortlist_, mtpHeadCore_, mtpHeadScale_, mtpArgmaxBuf_;
   vk::Buffer specState_, specGdnQkv_, specGdnAb_, specHiddens_, specTaps_;
   // Gemma 4 attention scratch buffers
-  vk::Buffer scratch_input_, scratch_q_, scratch_k_, scratch_v_, scratch_a8_, scratch_attn_input_, scratch_gate_up_, scratch_gate_, scratch_logits_, scratch_res_;
+  vk::Buffer scratch_input_, scratch_q_, scratch_k_, scratch_v_, scratch_a8_, scratch_attn_input_, scratch_attn_partial_, scratch_attn_output_, scratch_gate_up_, scratch_gate_, scratch_logits_, scratch_res_;
+  // Gemma 4 PLE buffers
+  vk::Buffer scratch_ple_proj_, scratch_ple_gated_, scratch_ple_out_;
   uint32_t lastVerifyT_ = 0;
   std::vector<uint32_t> mtpVocabIds_;
   std::unique_ptr<DsparkEngine> dspark_;

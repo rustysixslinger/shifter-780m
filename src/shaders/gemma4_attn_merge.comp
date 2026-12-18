@@ -1,0 +1,51 @@
+#version 460
+// Merge Gemma 4 attention decode split-K partials
+// Each partial has: [m, l, O[head_dim]] where m is max, l is sum of exp, O is accumulated V
+// Output: normalized attention result O / l
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t part, out_;
+  uint nh, nkv, head_dim, chunks;
+} p;
+
+const uint G = 4;  // E4B: 8 heads / 2 KV heads = 4
+
+void main() {
+  uint kvh = gl_WorkGroupID.x;
+  uint h = gl_WorkGroupID.y;
+  uint d = gl_LocalInvocationID.x;
+  
+  uint hd = p.head_dim;
+  uint global_h = kvh * G + h;
+  
+  // Each partial is (hd + 2) floats: [m, l, O[hd]]
+  uint partial_size = hd + 2;
+  uint64_t base = p.part + uint64_t(global_h) * p.chunks * partial_size * 4;
+  
+  // Find max across all chunks
+  float m = -1e30;
+  for (uint c = 0; c < p.chunks; ++c) {
+    F32 part = F32(base + uint64_t(c) * partial_size * 4);
+    m = max(m, part.v[0]);
+  }
+  
+  // Accumulate weighted sum
+  float l = 0.0;
+  float o = 0.0;
+  for (uint c = 0; c < p.chunks; ++c) {
+    F32 part = F32(base + uint64_t(c) * partial_size * 4);
+    float mz = part.v[0];
+    float f = (mz <= -1e29) ? 0.0 : exp2(mz - m);
+    l += part.v[1] * f;
+    if (d < hd) {
+      o += part.v[2 + d] * f;
+    }
+  }
+  
+  // Write normalized output
+  if (d < hd) {
+    float v = o / l;
+    F32(p.out_ + uint64_t(global_h * hd + d) * 4).v[0] = v;
+  }
+}

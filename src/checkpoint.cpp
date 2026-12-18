@@ -233,9 +233,15 @@ void Checkpoint::parse_map(const std::string &text) {
     k.logitSoftcap = k.finalLogitSoftcap;  // Keep both fields in sync
     k.contextLength = c.value("context_length", 131072u);
     k.ffnLength = c.value("feed_forward_length", 10240u);
+    // Handle both layer_types (string array) and sliding_window_pattern (bool array)
     if (c.contains("layer_types")) {
       for (auto &t : c["layer_types"])
         k.fullAttention.push_back(t == "full_attention");
+    } else if (c.contains("sliding_window_pattern")) {
+      // sliding_window_pattern: true = sliding (not global), false = global
+      // Convert to fullAttention: true = global, false = sliding
+      for (auto &isSliding : c["sliding_window_pattern"])
+        k.fullAttention.push_back(!isSliding.get<bool>());
     }
   } else {
     k.rotaryDim = uint32_t(k.headDim * c["rope_parameters"]["partial_rotary_factor"].get<double>());

@@ -534,6 +534,13 @@ void Model::prefill(const std::vector<uint32_t> &ids) {
     qwen4_prefill(ids);
     return;
   }
+  if (isGemma4_) {
+    // Gemma4: serial prefill only (no batched prefill implementation yet)
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+      step(ids[i]);
+    }
+    return;
+  }
   const auto &c = ck_.config();
   const uint32_t H = c.hidden;
   if (pos_ + ids.size() > opt_.capacity)

@@ -8,8 +8,13 @@
 // - Sliding layers: head_dim=256, theta=10000, rot=256 (full rotation)
 // - Global layers: head_dim=512, theta=1000000, rot=128 (25% rotation, p-RoPE)
 // - Shared KV: layers 24-41 reuse K/V from layers 22 (sliding) and 23 (global)
+//
+// FIX (C10): Support head_dim=512 for global layers
+// - Increased local_size_x to 512
+// - Increased vals array to 512
+// - Increased red array to 16 (512/32 = 16 subgroups)
 #include "common.glsl"
-layout(local_size_x = 256) in;
+layout(local_size_x = 512) in;
 layout(push_constant, scalar) uniform P {
   uint64_t x, qnorm, knorm, q, kcache, vcache;
   uint nh, nkv, pos0, capacity, head_dim, rot, xStride;
@@ -19,8 +24,8 @@ layout(push_constant, scalar) uniform P {
   uint ropeBufBase;
   uint shared_kv_layer;  // 0 = no sharing, >0 = layer index to read K/V from
 } p;
-shared float red[8];
-shared float vals[256];
+shared float red[16];  // FIX: 16 subgroups for 512 threads
+shared float vals[512];  // FIX: 512 elements for head_dim=512
 
 void main() {
   uint h = gl_WorkGroupID.x, d = gl_LocalInvocationID.x, t = gl_WorkGroupID.y;
@@ -33,55 +38,63 @@ void main() {
   uint vOff = kOff + p.nkv * p.head_dim;
   
   // Handle value heads (no norm, no RoPE)
-  if (h >= p.nh + p.nkv) {
+  // FIX: Don't return early - use conditional execution to avoid barrier issues
+  bool isValue = h >= p.nh + p.nkv;
+  if (isValue) {
     uint vh = h - p.nh - p.nkv;
-    F16(p.vcache + (uint64_t(vh) * p.capacity + pos) * p.head_dim * 2).v[d] = 
-      float16_t(x.v[vOff + vh * p.head_dim + d]);
-    return;
-  }
-  
-  // Handle query and key heads (with norm and RoPE)
-  bool isQ = h < p.nh;
-  uint src = isQ ? qOff + h * p.head_dim : kOff + (h - p.nh) * p.head_dim;
-  
-  // If shared KV, read from the shared layer's cache instead of computing
-  if (p.shared_kv_layer > 0 && !isQ) {
-    // For shared KV layers, we still need to compute Q, but K/V come from the shared layer
-    // K is already in the cache from the shared layer, so we just skip storing it
-    // V is also already in the cache, so we skip storing it
-    // But we still need to output Q for the attention computation
-    // Fall through to compute Q normally
-  }
-  
-  // RMSNorm
-  float a = x.v[src + d];
-  float s = subgroupAdd(a * a);
-  if (subgroupElect()) red[gl_SubgroupID] = s;
-  barrier();
-  float ss = 0;
-  for (uint i = 0; i < gl_NumSubgroups; ++i) ss += red[i];
-  a = a * inversesqrt(ss / float(p.head_dim) + p.eps) * (bf16_at(isQ ? p.qnorm : p.knorm, d) + 1.0);
-  vals[d] = a;
-  barrier();
-  
-  // RoPE (only on first rot dimensions)
-  uint half_ = p.rot / 2;
-  if (d < p.rot) {
-    uint i = d % half_;
-    uint rpos = rope_pos_coord(i, pos, p.ropePosBuf, p.ropeOffset, p.ropeBufBase);
-    float freq = pow(p.theta, -2.0 * float(i) / float(p.rot));
-    float ang = float(rpos) * freq;
-    float c = cos(ang), sn = sin(ang);
-    a = d < half_ ? vals[d] * c - vals[d + half_] * sn : vals[d] * c + vals[d - half_] * sn;
-  }
-  
-  // Output Q or store K in cache
-  if (isQ) {
-    F32(p.q + uint64_t(t) * p.nh * p.head_dim * 4).v[h * p.head_dim + d] = a;
+    // FIX (C12): Only write V cache if not using shared KV
+    // Consumer layers (24-41) should NOT overwrite producer's V cache
+    if (p.shared_kv_layer == 0 && d < p.head_dim) {
+      F16(p.vcache + (uint64_t(vh) * p.capacity + pos) * p.head_dim * 2).v[d] = 
+        float16_t(x.v[vOff + vh * p.head_dim + d]);
+    }
   } else {
-    // Only store K if not using shared KV
-    if (p.shared_kv_layer == 0) {
-      F16(p.kcache + (uint64_t(h - p.nh) * p.capacity + pos) * p.head_dim * 2).v[d] = float16_t(a);
+    // Handle query and key heads (with norm and RoPE)
+    bool isQ = h < p.nh;
+    uint src = isQ ? qOff + h * p.head_dim : kOff + (h - p.nh) * p.head_dim;
+    
+    // FIX: Only process if d < head_dim (for head_dim=256, threads 256-511 are idle)
+    // But don't return early - use conditional execution
+    if (d < p.head_dim) {
+      // RMSNorm
+      float a = x.v[src + d];
+      float s = subgroupAdd(a * a);
+      if (subgroupElect()) red[gl_SubgroupID] = s;
+      barrier();
+      float ss = 0;
+      // FIX: Only sum active subgroups based on head_dim
+      // For head_dim=256: 8 subgroups active (256/32)
+      // For head_dim=512: 16 subgroups active (512/32)
+      uint active_subgroups = p.head_dim / 32;
+      for (uint i = 0; i < active_subgroups; ++i) ss += red[i];
+      // FIX (C11): Read norm weights as F32, not bf16
+      // Converter stores attn_q_norm/attn_k_norm as F32, not bf16
+      float norm_weight = F32(isQ ? p.qnorm : p.knorm).v[d];
+      a = a * inversesqrt(ss / float(p.head_dim) + p.eps) * (norm_weight + 1.0);
+      vals[d] = a;
+      barrier();
+      
+      // RoPE (only on first rot dimensions)
+      uint half_ = p.rot / 2;
+      if (d < p.rot) {
+        uint i = d % half_;
+        uint rpos = rope_pos_coord(i, pos, p.ropePosBuf, p.ropeOffset, p.ropeBufBase);
+        float freq = pow(p.theta, -2.0 * float(i) / float(p.rot));
+        float ang = float(rpos) * freq;
+        float c = cos(ang), sn = sin(ang);
+        // FIX: For head_dim=512 with rot=128, half_=64, so d < 128 and d+half_ < 192 (within vals[512])
+        a = d < half_ ? vals[d] * c - vals[d + half_] * sn : vals[d] * c + vals[d - half_] * sn;
+      }
+      
+      // Output Q or store K in cache
+      if (isQ) {
+        F32(p.q + uint64_t(t) * p.nh * p.head_dim * 4).v[h * p.head_dim + d] = a;
+      } else {
+        // Only store K if not using shared KV
+        if (p.shared_kv_layer == 0) {
+          F16(p.kcache + (uint64_t(h - p.nh) * p.capacity + pos) * p.head_dim * 2).v[d] = float16_t(a);
+        }
+      }
     }
   }
 }

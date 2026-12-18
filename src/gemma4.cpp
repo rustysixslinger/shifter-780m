@@ -124,7 +124,7 @@ void Model::gemma4_setup_pipelines(const std::filesystem::path &spv) {
   
   // Attention prep (RMSNorm + RoPE + KV cache write)
   // Gemma4AttnPrepPush: {x, qnorm, knorm, q, kcache, vcache, nh, nkv, pos0, capacity, head_dim, rot, xStride, eps, theta, ...}
-  pipe_["gemma4_attn_prep"] = mk("gemma4_attn_prep_v2", sizeof(Gemma4AttnPrepPush));
+  pipe_["gemma4_attn_prep"] = mk("gemma4_attn_prep", sizeof(Gemma4AttnPrepPush));
   
   // Quantization (FP32 -> A8) for attention input
   // QuantPush: {x, signs, scaleIn, sel, scaleMap, tok, out, K, xStride, rowBase, rowStride, outStride, beta, lb}
@@ -146,7 +146,7 @@ void Model::gemma4_setup_pipelines(const std::filesystem::path &spv) {
   
   // Attention scores (Q·K^T + softmax + scores·V)
   // AttnDecPush: {q, kcache, vcache, part, nh, nkv, n, capacity, chunks, head_dim}
-  pipe_["gemma4_attn_dec"] = mk("gemma4_attn_dec_v2", sizeof(AttnDecPush));
+  pipe_["gemma4_attn_dec"] = mk("gemma4_attn_dec", sizeof(AttnDecPush));
   
   // Attention merge (combine split-K partial results)
   // AttnMergePush: {part, out, nh, nkv, head_dim, chunks}

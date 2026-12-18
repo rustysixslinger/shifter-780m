@@ -119,8 +119,21 @@ void Model::gemma4_setup_pipelines(const std::filesystem::path &spv) {
   
   // Quantization (FP32 -> A8) for attention input
   // QuantPush: {x, signs, scaleIn, sel, scaleMap, tok, out, K, xStride, rowBase, rowStride, outStride, beta, lb}
-  // K=2560 (hidden), C_BLOCKS=5, local_size_x=128, HAD_BLOCK=512
-  pipe_["gemma4_quant"] = mk("quant", sizeof(QuantPush), {128u, 0u, 0u, 512u, 5u});
+  // Need separate pipelines for different K values: local_size_x = K / 16 (when HAD_BLOCK=512, C=4)
+  const auto &c = ck_.config();
+  const uint32_t H = c.hidden;
+  const uint32_t FFN_DIM = c.ffnLength;
+  const uint32_t Q_DIM_SLIDING = c.heads * c.headDimSwa;  // 8 * 256 = 2048
+  const uint32_t Q_DIM_GLOBAL = c.heads * c.headDim;      // 8 * 512 = 4096
+  
+  // K=2560 (hidden state): needs 160 threads
+  pipe_["gemma4_quant_h"] = mk("quant", sizeof(QuantPush), {160u, 0u, 0u, 512u, 4u});
+  // K=2048 (sliding attention output): needs 128 threads
+  pipe_["gemma4_quant_q_sliding"] = mk("quant", sizeof(QuantPush), {128u, 0u, 0u, 512u, 4u});
+  // K=4096 (global attention output): needs 256 threads
+  pipe_["gemma4_quant_q_global"] = mk("quant", sizeof(QuantPush), {256u, 0u, 0u, 512u, 4u});
+  // K=10240 (FFN down input): needs 640 threads
+  pipe_["gemma4_quant_ffn"] = mk("quant", sizeof(QuantPush), {640u, 0u, 0u, 512u, 4u});
   
   // Attention scores (Q·K^T + softmax + scores·V)
   // AttnDecPush: {q, kcache, vcache, part, nh, nkv, n, capacity, chunks}
@@ -192,9 +205,9 @@ std::vector<float> Model::gemma4_step(uint32_t token, int stopAfter) {
     gpu_.barrier();
     
     // Step 3: Quantize input to A8 format
-    QuantPush q{scratch_input_.address, 0, 0, 0, 0, 0, scratch_a8_.address,
+    QuantPush q{scratch_input_.address, 0, 0, 0, 0, 0, scratch_a8_.address, 
                 H, 0, 0, 0, Rec4k, 0.0f, 0.0f};
-    gpu_.dispatch(pipe_["gemma4_quant"], q, 1);
+    gpu_.dispatch(pipe_["gemma4_quant_h"], q, 1);
     gpu_.barrier();
     
     // Step 3: Project to Q, K, V using INT8 GEMV
@@ -317,7 +330,9 @@ std::vector<float> Model::gemma4_step(uint32_t token, int stopAfter) {
     // Quantize attention output [HEADS * HEAD_DIM] to A8
     QuantPush qOut{scratch_attn_input_.address, 0, 0, 0, 0, 0, scratch_a8_.address,
                    HEADS * HEAD_DIM, 0, 0, 0, Rec4k, 0.0f, 0.0f};
-    gpu_.dispatch(pipe_["gemma4_quant"], qOut, 1);
+    // Use sliding or global quant pipeline based on layer type
+    const char *quantQPipe = isGlobal ? "gemma4_quant_q_global" : "gemma4_quant_q_sliding";
+    gpu_.dispatch(pipe_[quantQPipe], qOut, 1);
     gpu_.barrier();
     
     // Project [HEADS * HEAD_DIM] -> [H] using INT8 GEMV
@@ -375,7 +390,7 @@ std::vector<float> Model::gemma4_step(uint32_t token, int stopAfter) {
     // Quantize input to A8 for FFN
     QuantPush qFfn{scratch_input_.address, 0, 0, 0, 0, 0, scratch_a8_.address,
                    H, 0, 0, 0, Rec4k, 0.0f, 0.0f};
-    gpu_.dispatch(pipe_["gemma4_quant"], qFfn, 1);
+    gpu_.dispatch(pipe_["gemma4_quant_h"], qFfn, 1);
     gpu_.barrier();
     
     // Gate projection: [H] -> [FFN_DIM]
@@ -400,7 +415,7 @@ std::vector<float> Model::gemma4_step(uint32_t token, int stopAfter) {
     // Quantize SwiGLU output to A8
     QuantPush qFfnDown{scratch_gate_.address, 0, 0, 0, 0, 0, scratch_a8_.address,
                        FFN_DIM, 0, 0, 0, Rec4k, 0.0f, 0.0f};
-    gpu_.dispatch(pipe_["gemma4_quant"], qFfnDown, 1);
+    gpu_.dispatch(pipe_["gemma4_quant_ffn"], qFfnDown, 1);
     gpu_.barrier();
     
     // Down projection: [FFN_DIM] -> [H]
@@ -446,7 +461,7 @@ std::vector<float> Model::gemma4_step(uint32_t token, int stopAfter) {
   // Quantize input to A8 for GEMV
   QuantPush qHead{scratch_input_.address, 0, 0, 0, 0, 0, scratch_a8_.address,
                   H, 0, 0, 0, Rec4k, 0.0f, 0.0f};
-  gpu_.dispatch(pipe_["gemma4_quant"], qHead, 1);
+  gpu_.dispatch(pipe_["gemma4_quant_h"], qHead, 1);
   gpu_.barrier();
   
   // SQ6 GEMV: [H] -> [V] using tied token embedding

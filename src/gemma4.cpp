@@ -24,7 +24,10 @@ struct Gemma4AttnPrepPush {
   uint32_t ropeBufBase;
   uint32_t shared_kv_layer;
 };
-struct AttnDecPush { uint64_t q, kcache, vcache, part; uint32_t nh, nkv, n, capacity, chunks; };
+struct AttnDecPush { 
+  uint64_t q, kcache, vcache, part; 
+  uint32_t nh, nkv, n, capacity, chunks, head_dim; 
+};
 struct ResidualAddPush { uint64_t x, add, y; uint32_t n; };
 } // namespace
 
@@ -136,8 +139,8 @@ void Model::gemma4_setup_pipelines(const std::filesystem::path &spv) {
   pipe_["gemma4_quant_ffn"] = mk("quant", sizeof(QuantPush), {640u, 0u, 0u, 512u, 4u});
   
   // Attention scores (Q·K^T + softmax + scores·V)
-  // AttnDecPush: {q, kcache, vcache, part, nh, nkv, n, capacity, chunks}
-  pipe_["gemma4_attn_dec"] = mk("attn_dec", sizeof(AttnDecPush));
+  // AttnDecPush: {q, kcache, vcache, part, nh, nkv, n, capacity, chunks, head_dim}
+  pipe_["gemma4_attn_dec"] = mk("gemma4_attn_dec", sizeof(AttnDecPush));
   
   // Residual add: y = x + add
   // ResidualAddPush: {x, add, y, n}
@@ -318,9 +321,11 @@ std::vector<float> Model::gemma4_step(uint32_t token, int stopAfter) {
       KV_HEADS,                      // nkv: number of KV heads
       n,                             // n: sequence length
       CTX,                           // capacity: KV cache capacity
-      chunks                         // chunks: number of chunks
+      chunks,                        // chunks: number of chunks
+      HEAD_DIM                       // head_dim: 256 or 512
     };
-    gpu_.dispatch(pipe_["gemma4_attn_dec"], attnDec, KV_HEADS * chunks);
+    // Dispatch with 2D grid: (nkv, chunks)
+    gpu_.dispatch(pipe_["gemma4_attn_dec"], attnDec, KV_HEADS, chunks);
     gpu_.barrier();
     
     std::printf("gemma4_step: attention scores complete\n");

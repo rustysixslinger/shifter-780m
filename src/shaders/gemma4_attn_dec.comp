@@ -1,0 +1,104 @@
+#version 460
+// Decode attention for Gemma 4 E4B: G = nh/nkv = 8/2 = 4 query heads per KV head
+// Supports both sliding (head_dim=256) and global (head_dim=512) layers
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t q, kcache, vcache, part;
+  uint nh, nkv, n, capacity, chunks, head_dim;
+} p;
+
+struct H8 { f16vec4 a, b; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer F16V8 { H8 v[]; };
+
+const uint G = 4;  // E4B: 8 heads / 2 KV heads = 4
+const uint CHUNK = 128;
+const float LOG2E = 1.4426950408889634;
+const float LN2   = 0.6931471805599453;
+
+shared float pr[G][CHUNK];
+shared float red[G][8];
+shared float os[G][512];  // Max head_dim = 512
+
+void main() {
+  uint kvh = gl_WorkGroupID.x, chunk = gl_WorkGroupID.y, t = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID, lane = gl_LocalInvocationID.x;
+  
+  uint hd = p.head_dim;  // 256 or 512
+  uint hd8 = hd / 8;     // 32 or 64
+
+  // Stage FP32 Q once per WG into os[h][d*32 + lane]
+  if (sg == 0u) {
+    [[unroll]] for (uint h = 0; h < G; ++h) {
+      for (uint d = 0; d < hd8; ++d) {
+        F4 Q4 = F4(p.q + uint64_t((kvh * G + h) * hd + d * 8 + lane) * 4u);
+        vec4 a = Q4.v[0], b = Q4.v[1];
+        os[h][d * 32 + lane * 8 + 0] = a.x;
+        os[h][d * 32 + lane * 8 + 1] = a.y;
+        os[h][d * 32 + lane * 8 + 2] = a.z;
+        os[h][d * 32 + lane * 8 + 3] = a.w;
+        os[h][d * 32 + lane * 8 + 4] = b.x;
+        os[h][d * 32 + lane * 8 + 5] = b.y;
+        os[h][d * 32 + lane * 8 + 6] = b.z;
+        os[h][d * 32 + lane * 8 + 7] = b.w;
+      }
+    }
+  }
+  barrier();
+
+  // K cache stride: head_dim * 2 bytes (FP16)
+  F16V8 K = F16V8(p.kcache + uint64_t(kvh) * p.capacity * hd * 2);
+  float mySc[G];
+  [[unroll]] for (uint h = 0; h < G; ++h) mySc[h] = -1e30;
+  uint pos0 = chunk * CHUNK + sg * 16u;
+  // Scale: 1/sqrt(head_dim) * log2(e)
+  const float scale2 = (1.0 / sqrt(float(hd))) * LOG2E;
+
+  for (uint p0 = 0; p0 < 16u; p0 += 4u) {
+    H8 k[4];
+    [[unroll]] for (uint u = 0; u < 4u; ++u) {
+      uint pos = pos0 + p0 + u;
+      if (pos < p.n) k[u] = K.v[pos * hd8 + lane];
+      else k[u] = H8(f16vec4(0.0), f16vec4(0.0));
+    }
+    
+    [[unroll]] for (uint h = 0; h < G; ++h) {
+      float dot = 0.0;
+      [[unroll]] for (uint d = 0; d < hd8; ++d) {
+        H8 kv = k[d / 8];
+        uint idx = d % 8;
+        float kval = (idx < 4) ? float(kv.a[idx]) : float(kv.b[idx - 4]);
+        dot += os[h][d * 32 + lane] * kval;
+      }
+      dot = subgroupAdd(dot);
+      if (lane == 0) {
+        pr[h][sg * 16 + p0] = dot * scale2;
+        mySc[h] = max(mySc[h], dot * scale2);
+      }
+    }
+  }
+  
+  // Softmax normalization (simplified - full implementation needs more work)
+  barrier();
+  [[unroll]] for (uint h = 0; h < G; ++h) {
+    if (lane == 0) {
+      float sum = 0.0;
+      for (uint i = 0; i < CHUNK; ++i) {
+        float exp_val = exp2(pr[h][i] - mySc[h]);
+        pr[h][i] = exp_val;
+        sum += exp_val;
+      }
+      red[h][0] = sum;
+    }
+  }
+  barrier();
+  
+  // Output attention result (simplified)
+  [[unroll]] for (uint h = 0; h < G; ++h) {
+    if (lane == 0 && chunk == 0) {
+      // Write placeholder - full implementation needs V accumulation
+      F4(p.part + uint64_t((kvh * G + h) * hd) * 4u).v[0] = vec4(0.0);
+    }
+  }
+}

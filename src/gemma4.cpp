@@ -393,22 +393,23 @@ std::vector<float> Model::gemma4_step(uint32_t token, int stopAfter) {
     gpu_.dispatch(pipe_["gemma4_quant_h"], qFfn, 1);
     gpu_.barrier();
     
-    // Gate projection: [H] -> [FFN_DIM]
+    // Gate projection: [H] -> [FFN_DIM] at offset 0 in combined buffer
     const auto &gateW = ck_.weight(layerPrefix + ".ffn.gate");
     GemvI8Push gateProj{addr(gateW.core), scratch_a8_.address, addr(gateW.outputScale),
-                        scratch_gate_.address, 0, H, FFN_DIM, Rec4k, 0};
+                        scratch_gate_up_.address, 0, H, FFN_DIM, Rec4k, 0};
     gpu_.dispatch(pipe_["gemma4_gemv_i8"], gateProj, (FFN_DIM + 3) / 4);
     gpu_.barrier();
     
-    // Up projection: [H] -> [FFN_DIM]
+    // Up projection: [H] -> [FFN_DIM] at offset FFN_DIM in combined buffer
     const auto &upW = ck_.weight(layerPrefix + ".ffn.up");
     GemvI8Push upProj{addr(upW.core), scratch_a8_.address, addr(upW.outputScale),
-                      scratch_up_.address, 0, H, FFN_DIM, Rec4k, 0};
+                      scratch_gate_up_.address + FFN_DIM * 4, 0, H, FFN_DIM, Rec4k, 0};
     gpu_.dispatch(pipe_["gemma4_gemv_i8"], upProj, (FFN_DIM + 3) / 4);
     gpu_.barrier();
     
-    // SwiGLU activation: gate * sigmoid(gate) * up -> scratch_gate_
-    SwigluPush swiglu{scratch_gate_.address, scratch_up_.address, FFN_DIM};
+    // SwiGLU activation: silu(gate) * up -> scratch_gate_
+    // SwiGLU expects gu to be [gate(F), up(F)] contiguous
+    SwigluPush swiglu{scratch_gate_up_.address, scratch_gate_.address, FFN_DIM};
     gpu_.dispatch(pipe_["gemma4_swiglu"], swiglu, FFN_DIM / 256);
     gpu_.barrier();
     
@@ -678,9 +679,11 @@ void Model::gemma4_alloc_buffers() {
   const uint32_t attnPrepInputSize = (HEADS + 2 * KV_HEADS) * HEAD_DIM * 4;
   scratch_attn_input_ = gpu_.alloc(attnPrepInputSize, "gemma4 attn input");
   
-  // FFN buffers: gate and up projections [FFN_DIM] FP32
+  // FFN buffers: combined gate+up buffer for SwiGLU [2 * FFN_DIM] FP32
+  // SwiGLU expects gate and up to be contiguous: [gate(F), up(F)]
+  scratch_gate_up_ = gpu_.alloc(2 * FFN_DIM * 4, "gemma4 gate_up");
+  // Output buffer for SwiGLU result
   scratch_gate_ = gpu_.alloc(FFN_DIM * 4, "gemma4 gate");
-  scratch_up_ = gpu_.alloc(FFN_DIM * 4, "gemma4 up");
   
   // Residual stream buffer [H] FP32 - keeps x on GPU throughout
   scratch_res_ = gpu_.alloc(H * 4, "gemma4 residual");

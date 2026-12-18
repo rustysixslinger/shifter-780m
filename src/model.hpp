@@ -270,7 +270,7 @@ private:
   vk::Buffer mtpShortlist_, mtpHeadCore_, mtpHeadScale_, mtpArgmaxBuf_;
   vk::Buffer specState_, specGdnQkv_, specGdnAb_, specHiddens_, specTaps_;
   // Gemma 4 attention scratch buffers
-  vk::Buffer scratch_input_, scratch_q_, scratch_k_, scratch_v_, scratch_a8_, scratch_attn_input_, scratch_gate_, scratch_up_;
+  vk::Buffer scratch_input_, scratch_q_, scratch_k_, scratch_v_, scratch_a8_, scratch_attn_input_, scratch_gate_, scratch_up_, scratch_logits_, scratch_res_;
   uint32_t lastVerifyT_ = 0;
   std::vector<uint32_t> mtpVocabIds_;
   std::unique_ptr<DsparkEngine> dspark_;

@@ -25,6 +25,7 @@ struct Gemma4AttnPrepPush {
   uint32_t shared_kv_layer;
 };
 struct AttnDecPush { uint64_t q, kcache, vcache, part; uint32_t nh, nkv, n, capacity, chunks; };
+struct ResidualAddPush { uint64_t x, add, y; uint32_t n; };
 } // namespace
 
 namespace eng {
@@ -125,6 +126,10 @@ void Model::gemma4_setup_pipelines(const std::filesystem::path &spv) {
   // AttnDecPush: {q, kcache, vcache, part, nh, nkv, n, capacity, chunks}
   pipe_["gemma4_attn_dec"] = mk("attn_dec", sizeof(AttnDecPush));
   
+  // Residual add: y = x + add
+  // ResidualAddPush: {x, add, y, n}
+  pipe_["gemma4_residual_add"] = mk("residual_add", sizeof(ResidualAddPush));
+  
   std::printf("gemma4: %zu pipelines created\n", pipe_.size());
   std::fflush(stdout);
   
@@ -153,6 +158,16 @@ std::vector<float> Model::gemma4_step(uint32_t token, int stopAfter) {
   std::vector<float> x(H);
   gemma4_embed_token(token, x.data());
   
+  // Upload initial embedding to GPU before starting command buffer recording
+  gpu_.upload(scratch_res_, 0, x.data(), H * 4);
+  
+  // Begin GPU command buffer recording
+  gpu_.begin();
+  
+  // Copy residual stream to input buffer for first layer
+  gpu_.copy(scratch_res_, 0, scratch_input_, 0, H * 4);
+  gpu_.barrier();
+  
   // 2. For each layer (0-41):
   //    a. Attention (with RoPE, sliding/global variants)
   //    b. FFN (with SwiGLU)
@@ -166,10 +181,17 @@ std::vector<float> Model::gemma4_step(uint32_t token, int stopAfter) {
     const uint32_t HEAD_DIM = isGlobal ? c.headDim : c.headDimSwa;  // 512 for global, 256 for sliding
     const float ropeTheta = isGlobal ? c.ropeTheta : c.ropeThetaSwa;
     
-    // Step 1: Upload embedding to scratch_input_
-    gpu_.upload(scratch_input_, 0, x.data(), H * 4);
+    // Build weight name prefix for this layer
+    std::string layerPrefix = "text.layers." + std::to_string(layer);
     
-    // Step 2: Quantize input to A8 format
+    // Step 2: Apply input RMSNorm before attention
+    const auto &attnNorm = ck_.weight(layerPrefix + ".attn_norm");
+    NormPush attnNormPush{scratch_input_.address, addr(attnNorm.core), scratch_input_.address, 0,
+                          H, 0, c.eps};
+    gpu_.dispatch(pipe_["gemma4_rmsnorm"], attnNormPush, 1);
+    gpu_.barrier();
+    
+    // Step 3: Quantize input to A8 format
     QuantPush q{scratch_input_.address, 0, 0, 0, 0, 0, scratch_a8_.address,
                 H, 0, 0, 0, Rec4k, 0.0f, 0.0f};
     gpu_.dispatch(pipe_["gemma4_quant"], q, 1);
@@ -178,29 +200,28 @@ std::vector<float> Model::gemma4_step(uint32_t token, int stopAfter) {
     // Step 3: Project to Q, K, V using INT8 GEMV
     const uint32_t HEADS = c.heads;
     const uint32_t KV_HEADS = c.kvHeads;
-    
-    // Build weight name prefix for this layer
-    std::string layerPrefix = "text.layers." + std::to_string(layer);
       
     // Q projection: [H] -> [HEADS * HEAD_DIM] at offset 0
     const auto &qw = ck_.weight(layerPrefix + ".attention.query");
+    const uint32_t qRows = HEADS * HEAD_DIM;
     GemvI8Push qProj{addr(qw.core), scratch_a8_.address, addr(qw.outputScale),
-                     scratch_attn_input_.address, 0, H, HEADS * HEAD_DIM, Rec4k, 0};
-    gpu_.dispatch(pipe_["gemma4_gemv_i8"], qProj, 1);
+                     scratch_attn_input_.address, 0, H, qRows, Rec4k, 0};
+    gpu_.dispatch(pipe_["gemma4_gemv_i8"], qProj, (qRows + 3) / 4);
     gpu_.barrier();
     
     // K projection: [H] -> [KV_HEADS * HEAD_DIM] at offset HEADS * HEAD_DIM
     const auto &kw = ck_.weight(layerPrefix + ".attention.key");
+    const uint32_t kvRows = KV_HEADS * HEAD_DIM;
     GemvI8Push kProj{addr(kw.core), scratch_a8_.address, addr(kw.outputScale),
-                     scratch_attn_input_.address + HEADS * HEAD_DIM * 4, 0, H, KV_HEADS * HEAD_DIM, Rec4k, 0};
-    gpu_.dispatch(pipe_["gemma4_gemv_i8"], kProj, 1);
+                     scratch_attn_input_.address + HEADS * HEAD_DIM * 4, 0, H, kvRows, Rec4k, 0};
+    gpu_.dispatch(pipe_["gemma4_gemv_i8"], kProj, (kvRows + 3) / 4);
     gpu_.barrier();
     
     // V projection: [H] -> [KV_HEADS * HEAD_DIM] at offset (HEADS + KV_HEADS) * HEAD_DIM
     const auto &vw = ck_.weight(layerPrefix + ".attention.value");
     GemvI8Push vProj{addr(vw.core), scratch_a8_.address, addr(vw.outputScale),
-                     scratch_attn_input_.address + (HEADS + KV_HEADS) * HEAD_DIM * 4, 0, H, KV_HEADS * HEAD_DIM, Rec4k, 0};
-    gpu_.dispatch(pipe_["gemma4_gemv_i8"], vProj, 1);
+                     scratch_attn_input_.address + (HEADS + KV_HEADS) * HEAD_DIM * 4, 0, H, kvRows, Rec4k, 0};
+    gpu_.dispatch(pipe_["gemma4_gemv_i8"], vProj, (kvRows + 3) / 4);
     gpu_.barrier();
     
     std::printf("gemma4_step: Q/K/V projection complete\n");
@@ -303,23 +324,53 @@ std::vector<float> Model::gemma4_step(uint32_t token, int stopAfter) {
     const auto &ow = ck_.weight(layerPrefix + ".attention.output");
     GemvI8Push oProj{addr(ow.core), scratch_a8_.address, addr(ow.outputScale),
                      scratch_input_.address, 0, HEADS * HEAD_DIM, H, Rec4k, 0};
-    gpu_.dispatch(pipe_["gemma4_gemv_i8"], oProj, 1);
+    gpu_.dispatch(pipe_["gemma4_gemv_i8"], oProj, (H + 3) / 4);
+    gpu_.barrier();
+    
+    // Debug: check values after attention output projection (before post-norm)
+    // TODO: Add debug after GPU execution is working
+    
+    // Apply attention post-norm
+    const auto &attnPostNorm = ck_.weight(layerPrefix + ".post_attention_norm");
+    
+    // Debug: check weight values from CPU-side tensor data
+    if (layer == 0) {
+      const float *weightData = reinterpret_cast<const float *>(ck_.tensor(attnPostNorm.core).data);
+      float wSum = 0, wMin = weightData[0], wMax = weightData[0];
+      for (uint32_t i = 0; i < H; ++i) {
+        wSum += weightData[i];
+        wMin = std::min(wMin, weightData[i]);
+        wMax = std::max(wMax, weightData[i]);
+      }
+      std::printf("gemma4_step layer 0: attn_post_norm weights sum=%.4f min=%.4f max=%.4f\n", 
+                  wSum, wMin, wMax);
+      std::fflush(stdout);
+    }
+    
+    NormPush attnPostNormPush{scratch_input_.address, addr(attnPostNorm.core), scratch_input_.address, 0,
+                              H, 0, c.eps};
+    gpu_.dispatch(pipe_["gemma4_rmsnorm"], attnPostNormPush, 1);
     gpu_.barrier();
     
     // Residual connection: add original input (x) back to attention output
-    // Download attention output, add residual, upload back
-    std::vector<float> attnOut(H);
-    gpu_.download(scratch_input_, 0, attnOut.data(), H * 4);
-    for (uint32_t i = 0; i < H; ++i) {
-      attnOut[i] += x[i];  // Add residual
-    }
-    gpu_.upload(scratch_input_, 0, attnOut.data(), H * 4);
+    // GPU dispatch: scratch_input_ = scratch_input_ + scratch_res_
+    ResidualAddPush resAdd1{scratch_input_.address, scratch_res_.address, scratch_input_.address, H};
+    gpu_.dispatch(pipe_["gemma4_residual_add"], resAdd1, 1);
+    gpu_.barrier();
     
-    std::printf("gemma4_step: output projection + residual complete\n");
-    std::fflush(stdout);
+    // Copy result to scratch_res_ for FFN residual
+    gpu_.copy(scratch_input_, 0, scratch_res_, 0, H * 4);
+    gpu_.barrier();
     
     // Step 7: FFN (gate/up projections, SwiGLU, down projection)
     const uint32_t FFN_DIM = c.ffnLength;  // 10240 for E4B
+    
+    // Apply input RMSNorm before FFN
+    const auto &ffnNorm = ck_.weight(layerPrefix + ".ffn_norm");
+    NormPush ffnNormPush{scratch_input_.address, addr(ffnNorm.core), scratch_input_.address, 0,
+                         H, 0, c.eps};
+    gpu_.dispatch(pipe_["gemma4_rmsnorm"], ffnNormPush, 1);
+    gpu_.barrier();
     
     // Quantize input to A8 for FFN
     QuantPush qFfn{scratch_input_.address, 0, 0, 0, 0, 0, scratch_a8_.address,
@@ -331,14 +382,14 @@ std::vector<float> Model::gemma4_step(uint32_t token, int stopAfter) {
     const auto &gateW = ck_.weight(layerPrefix + ".ffn.gate");
     GemvI8Push gateProj{addr(gateW.core), scratch_a8_.address, addr(gateW.outputScale),
                         scratch_gate_.address, 0, H, FFN_DIM, Rec4k, 0};
-    gpu_.dispatch(pipe_["gemma4_gemv_i8"], gateProj, 1);
+    gpu_.dispatch(pipe_["gemma4_gemv_i8"], gateProj, (FFN_DIM + 3) / 4);
     gpu_.barrier();
     
     // Up projection: [H] -> [FFN_DIM]
     const auto &upW = ck_.weight(layerPrefix + ".ffn.up");
     GemvI8Push upProj{addr(upW.core), scratch_a8_.address, addr(upW.outputScale),
                       scratch_up_.address, 0, H, FFN_DIM, Rec4k, 0};
-    gpu_.dispatch(pipe_["gemma4_gemv_i8"], upProj, 1);
+    gpu_.dispatch(pipe_["gemma4_gemv_i8"], upProj, (FFN_DIM + 3) / 4);
     gpu_.barrier();
     
     // SwiGLU activation: gate * sigmoid(gate) * up -> scratch_gate_
@@ -356,22 +407,28 @@ std::vector<float> Model::gemma4_step(uint32_t token, int stopAfter) {
     const auto &downW = ck_.weight(layerPrefix + ".ffn.down");
     GemvI8Push downProj{addr(downW.core), scratch_a8_.address, addr(downW.outputScale),
                         scratch_input_.address, 0, FFN_DIM, H, Rec4k, 0};
-    gpu_.dispatch(pipe_["gemma4_gemv_i8"], downProj, 1);
+    gpu_.dispatch(pipe_["gemma4_gemv_i8"], downProj, (H + 3) / 4);
+    gpu_.barrier();
+    
+    // Apply FFN post-norm
+    const auto &ffnPostNorm = ck_.weight(layerPrefix + ".post_ffw_norm");
+    NormPush ffnPostNormPush{scratch_input_.address, addr(ffnPostNorm.core), scratch_input_.address, 0,
+                             H, 0, c.eps};
+    gpu_.dispatch(pipe_["gemma4_rmsnorm"], ffnPostNormPush, 1);
     gpu_.barrier();
     
     // FFN residual connection: add input back to FFN output
-    std::vector<float> ffnOut(H);
-    gpu_.download(scratch_input_, 0, ffnOut.data(), H * 4);
-    for (uint32_t i = 0; i < H; ++i) {
-      ffnOut[i] += attnOut[i];  // Add residual (attnOut has the post-attention value)
-    }
-    gpu_.upload(scratch_input_, 0, ffnOut.data(), H * 4);
+    // GPU dispatch: scratch_input_ = scratch_input_ + scratch_res_
+    ResidualAddPush resAdd2{scratch_input_.address, scratch_res_.address, scratch_input_.address, H};
+    gpu_.dispatch(pipe_["gemma4_residual_add"], resAdd2, 1);
+    gpu_.barrier();
     
     std::printf("gemma4_step: FFN complete\n");
     std::fflush(stdout);
     
-    // Update x for next layer
-    x = std::move(ffnOut);
+    // Copy result to scratch_res_ for next layer
+    gpu_.copy(scratch_input_, 0, scratch_res_, 0, H * 4);
+    gpu_.barrier();
   }
   
   // 3. Output norm (RMSNorm)
@@ -394,18 +451,38 @@ std::vector<float> Model::gemma4_step(uint32_t token, int stopAfter) {
   
   // SQ6 GEMV: [H] -> [V] using tied token embedding
   const auto &headW = ck_.weight("text.token_embedding");
+  
   GemvSqPush headProj{addr(headW.core), scratch_a8_.address, addr(headW.outputScale),
-                      scratch_input_.address, 0, H, V, Rec4k, V};
-  gpu_.dispatch(pipe_["gemma4_gemv_sq6"], headProj, 1);
+                      scratch_logits_.address, 0, H, V, Rec4k, V};
+  // Need (V + 3) / 4 workgroups since shader computes 4 rows per workgroup
+  const uint32_t headGrid = (V + 3) / 4;
+  gpu_.dispatch(pipe_["gemma4_gemv_sq6"], headProj, headGrid);
   gpu_.barrier();
   
   std::printf("gemma4_step: LM head complete\n");
   std::fflush(stdout);
   
+  // Wait for all GPU work to complete before reading results
+  gpu_.host_barrier();
+  gpu_.submit_wait();
+  
   // 5. Logit softcap (clamp to ±30.0)
   // TODO: Implement softcap shader or CPU-side clamp
   std::vector<float> logits(V);
-  gpu_.download(scratch_input_, 0, logits.data(), V * 4);
+  gpu_.download(scratch_logits_, 0, logits.data(), V * 4);
+  
+  // Debug: print logit statistics
+  float minLogit = logits[0], maxLogit = logits[0], sumLogit = 0;
+  uint32_t maxIdx = 0;
+  for (uint32_t i = 0; i < V; ++i) {
+    if (logits[i] < minLogit) minLogit = logits[i];
+    if (logits[i] > maxLogit) { maxLogit = logits[i]; maxIdx = i; }
+    sumLogit += logits[i];
+  }
+  std::printf("gemma4_step: logits min=%.4f max=%.4f avg=%.4f argmax=%u\n",
+              minLogit, maxLogit, sumLogit / V, maxIdx);
+  std::fflush(stdout);
+  
   for (uint32_t i = 0; i < V; ++i) {
     logits[i] = std::clamp(logits[i], -30.0f, 30.0f);
   }
@@ -540,16 +617,15 @@ void Model::gemma4_alloc_buffers() {
   std::printf("gemma4: allocating buffers...\n");
   std::fflush(stdout);
   
-  // KV cache: only layers 0-23 need their own cache (producers)
-  // Layers 24-41 are consumers that share from layers 22 (sliding) and 23 (global)
+  // KV cache: only producer layers need their own cache
+  // Consumer layers share from producer layers (sliding: layer 22, global: layer 23)
   const uint32_t KV_PRODUCER_LAYERS = 24;  // layers 0-23
   
   // Calculate KV cache size (BF16 = 2 bytes per element)
-  // Sliding layers (0-22): head_dim = 256
-  // Global layer (23): head_dim = 512
+  // Use c.fullAttention to determine which layers are global (head_dim=512) vs sliding (head_dim=256)
   uint64_t kvCacheBytes = 0;
   for (uint32_t l = 0; l < KV_PRODUCER_LAYERS; ++l) {
-    uint32_t headDim = (l == 23) ? c.headDim : c.headDimSwa;  // layer 23 is global
+    uint32_t headDim = c.fullAttention[l] ? c.headDim : c.headDimSwa;
     kvCacheBytes += KV_HEADS * headDim * 2 /*K+V*/ * 2 /*BF16*/ * CTX;
   }
   
@@ -562,7 +638,8 @@ void Model::gemma4_alloc_buffers() {
   
   // Scratch buffers for attention computation
   const uint32_t HEADS = c.heads;
-  const uint32_t HEAD_DIM = c.headDimSwa;  // sliding layers use 256
+  // Use max head_dim to accommodate both sliding (256) and global (512) layers
+  const uint32_t HEAD_DIM = std::max(c.headDim, c.headDimSwa);
   
   // Input buffer (hidden state): [H] FP32
   scratch_input_ = gpu_.alloc(H * 4, "gemma4 input");
@@ -575,7 +652,11 @@ void Model::gemma4_alloc_buffers() {
   scratch_v_ = gpu_.alloc(KV_HEADS * HEAD_DIM * 2, "gemma4 v");
   
   // A8 buffer for quantized input (FP32 -> A8)
-  scratch_a8_ = gpu_.alloc(Rec4k, "gemma4 a8");
+  // Need 512 header + max(FFN_DIM, HEADS * HEAD_DIM) codes
+  const uint32_t FFN_DIM = c.ffnLength;
+  const uint32_t maxK = std::max(FFN_DIM, HEADS * HEAD_DIM);
+  const uint32_t a8Size = 512 + maxK;
+  scratch_a8_ = gpu_.alloc(a8Size, "gemma4 a8");
   
   // Attention prep input buffer: concatenated Q, K, V in FP32
   // Q: [HEADS * HEAD_DIM] + K: [KV_HEADS * HEAD_DIM] + V: [KV_HEADS * HEAD_DIM]
@@ -583,9 +664,15 @@ void Model::gemma4_alloc_buffers() {
   scratch_attn_input_ = gpu_.alloc(attnPrepInputSize, "gemma4 attn input");
   
   // FFN buffers: gate and up projections [FFN_DIM] FP32
-  const uint32_t FFN_DIM = c.ffnLength;  // 10240 for E4B
   scratch_gate_ = gpu_.alloc(FFN_DIM * 4, "gemma4 gate");
   scratch_up_ = gpu_.alloc(FFN_DIM * 4, "gemma4 up");
+  
+  // Residual stream buffer [H] FP32 - keeps x on GPU throughout
+  scratch_res_ = gpu_.alloc(H * 4, "gemma4 residual");
+  
+  // Logits buffer: [V] FP32 for LM head output
+  const uint32_t V = c.vocab;
+  scratch_logits_ = gpu_.alloc(V * 4, "gemma4 logits");
   
   std::printf("gemma4: buffers allocated\n");
   std::fflush(stdout);

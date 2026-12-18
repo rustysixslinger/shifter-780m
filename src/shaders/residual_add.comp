@@ -1,0 +1,22 @@
+#version 460
+// Simple residual add: y[row][i] = x[row][i] + add[row][i]
+// One 256-thread workgroup per row, coalesced 128-bit F4 loads/stores.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t x, add, y;
+  uint n;
+} p;
+
+void main() {
+  uint row = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+  uint n4 = p.n >> 2;
+  
+  F4 X4 = F4(p.x + uint64_t(row) * p.n * 4);
+  F4 A4 = F4(p.add + uint64_t(row) * p.n * 4);
+  F4 Y4 = F4(p.y + uint64_t(row) * p.n * 4);
+  
+  for (uint i = tid; i < n4; i += 256u) {
+    Y4.v[i] = X4.v[i] + A4.v[i];
+  }
+}
